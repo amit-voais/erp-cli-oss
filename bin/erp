@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""
+erp — a command line for UltimatePOS-based ERPs.
+
+Built to be driven by a person or by an agent. Everything prints JSON on
+--json, discovery is a command rather than a document, and nothing is written
+without --commit.
+
+Standard library only, so it runs anywhere python3 does with nothing to
+install.
+
+    erp login                         store the server and token
+    erp whoami                        who this token acts as
+    erp resources                     what can be reached
+    erp schema <resource>             columns, filters, and what a write wants
+    erp list <resource> [options]     rows
+    erp get <resource> <id>           one row
+    erp create <resource> --data '{}' create (add --commit to actually write)
+    erp update <resource> --data '{}' update (add --commit to actually write)
+    erp trial-balance                 whether the ledger balances
+
+Options for list:
+    --filter k=v      repeatable; only columns the schema lists as filters
+    --search TEXT     free text over the resource's searchable columns
+    --from / --to     date window, YYYY-MM-DD
+    --limit / --offset
+    --asc             oldest first (default is newest first)
+"""
+
+import json
+import os
+import ssl
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_DIR = os.path.expanduser("~/.config/erp")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+TIMEOUT = 60
+
+
+def ssl_context():
+    """Verify certificates, finding a trust store wherever this machine keeps one.
+
+    A Python installed from python.org on macOS does not read the system
+    keychain and ships with no bundle of its own, so the default context
+    verifies nothing successfully and every request fails. The usual advice —
+    turn verification off — would send the token to whoever answered, so
+    instead the known locations are tried and the failure is explained if
+    none of them exists.
+    """
+    ctx = ssl.create_default_context()
+
+    if ctx.get_ca_certs():
+        return ctx
+
+    candidates = [os.environ.get("SSL_CERT_FILE")]
+
+    try:
+        import certifi
+        candidates.append(certifi.where())
+    except ImportError:
+        pass
+
+    candidates += [
+        "/etc/ssl/cert.pem",                              # macOS, and most BSDs
+        "/opt/homebrew/etc/ca-certificates/cert.pem",     # Homebrew, Apple silicon
+        "/usr/local/etc/openssl/cert.pem",                # Homebrew, Intel
+        "/etc/ssl/certs/ca-certificates.crt",             # Debian, Ubuntu
+        "/etc/pki/tls/certs/ca-bundle.crt",               # RHEL, Fedora
+    ]
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            try:
+                ctx.load_verify_locations(cafile=path)
+                return ctx
+            except ssl.SSLError:
+                continue
+
+    die(
+        "No certificate store this Python can read, so the server's identity "
+        "cannot be checked.\n"
+        "  Fix it with one of:\n"
+        "    /Applications/Python*/Install\\ Certificates.command\n"
+        "    python3 -m pip install certifi\n"
+        "    export SSL_CERT_FILE=/etc/ssl/cert.pem"
+    )
+
+
+SSL_CONTEXT = None
+
+
+# ── configuration ────────────────────────────────────────────────────────
+
+def load_config():
+    try:
+        with open(CONFIG_PATH) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        die("Not configured yet. Run:  erp login")
+    except json.JSONDecodeError:
+        die(f"{CONFIG_PATH} is not valid JSON. Fix or delete it, then run: erp login")
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+
+    # Written 0600 before anything goes into it, so the token is never briefly
+    # readable by other accounts on the machine.
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+
+
+def cmd_login(args):
+    base = input("ERP base URL (e.g. https://erp.example.com): ").strip().rstrip("/")
+
+    if not base:
+        die("No URL given.")
+
+    if not base.startswith("https://"):
+        # The token travels on every request. Over http it travels in the clear.
+        die("Refusing a non-https URL: the token would be sent unencrypted.")
+
+    print("\nIssue a token on the ERP server with:")
+    print("  php artisan erp:token issue --user=<username>\n")
+
+    token = input("Paste the token: ").strip()
+
+    if not token:
+        die("No token given.")
+
+    save_config({"base": base, "token": token})
+    print(f"\nSaved to {CONFIG_PATH} (readable only by you).")
+
+    try:
+        who = request("GET", "whoami")
+        print(f"Signed in as {who['username']} · {who['business']} (business {who['business_id']}).")
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"Saved, but the check failed: {exc}", file=sys.stderr)
+
+
+# ── transport ────────────────────────────────────────────────────────────
+
+def request(method, path, params=None, body=None):
+    cfg = load_config()
+    url = f"{cfg['base']}/api/cli/v1/{path}"
+
+    if params:
+        clean = {k: v for k, v in params.items() if v is not None}
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean)
+
+    data = urllib.parse.urlencode(body).encode() if body else None
+
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {cfg['token']}")
+    req.add_header("Accept", "application/json")
+
+    global SSL_CONTEXT
+    if SSL_CONTEXT is None:
+        SSL_CONTEXT = ssl_context()
+
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT, context=SSL_CONTEXT) as resp:
+            payload = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            die(f"HTTP {exc.code} from the server:\n{raw[:400]}")
+
+        if exc.code == 401:
+            die("Token rejected. It may be revoked or expired — issue a new one and run: erp login")
+
+        die(payload.get("message") or f"HTTP {exc.code}")
+    except urllib.error.URLError as exc:
+        die(f"Could not reach {cfg['base']}: {exc.reason}")
+
+    if not payload.get("success", True):
+        die(payload.get("message", "The server refused the request."))
+
+    return payload
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ── output ───────────────────────────────────────────────────────────────
+
+def emit(payload, as_json, table_key=None, columns=None):
+    """JSON when asked, or when nothing is on a terminal — a pipe means a
+    program is reading, and a program wants JSON."""
+    if as_json or not sys.stdout.isatty():
+        print(json.dumps(payload, indent=2, default=str))
+        return
+
+    rows = payload.get(table_key) if table_key else None
+
+    if not isinstance(rows, list) or not rows:
+        print(json.dumps(payload, indent=2, default=str))
+        return
+
+    cols = columns or list(rows[0].keys())
+    widths = {c: max(len(str(c)), *(len(str(r.get(c, ""))) for r in rows)) for c in cols}
+    widths = {c: min(w, 40) for c, w in widths.items()}
+
+    print("  ".join(str(c).ljust(widths[c]) for c in cols))
+    print("  ".join("-" * widths[c] for c in cols))
+
+    for r in rows:
+        print("  ".join(str(r.get(c, ""))[: widths[c]].ljust(widths[c]) for c in cols))
+
+    total = payload.get("total")
+    if total is not None:
+        print(f"\n{payload.get('returned', len(rows))} of {total}")
+
+
+# ── commands ─────────────────────────────────────────────────────────────
+
+def cmd_whoami(args):
+    emit(request("GET", "whoami"), args.json)
+
+
+def cmd_resources(args):
+    emit(request("GET", "resources"), args.json, "resources",
+         ["resource", "label", "writable"])
+
+
+def cmd_schema(args):
+    emit(request("GET", f"schema/{args.resource}"), args.json)
+
+
+def cmd_list(args):
+    filters = {}
+    for pair in args.filter or []:
+        if "=" not in pair:
+            die(f"--filter wants key=value, got: {pair}")
+        k, v = pair.split("=", 1)
+        filters[k] = v
+
+    payload = request("GET", f"list/{args.resource}", {
+        "filters": json.dumps(filters) if filters else None,
+        "search": args.search,
+        "from": getattr(args, "from"),
+        "to": args.to,
+        "limit": args.limit,
+        "offset": args.offset,
+        "desc": "0" if args.asc else "1",
+    })
+
+    emit(payload, args.json, "rows", args.columns.split(",") if args.columns else None)
+
+
+def cmd_get(args):
+    emit(request("GET", f"get/{args.resource}/{args.id}"), args.json)
+
+
+def cmd_write(action):
+    def run(args):
+        try:
+            data = json.loads(args.data)
+        except json.JSONDecodeError as exc:
+            die(f"--data is not valid JSON: {exc}")
+
+        payload = request("POST", f"write/{args.resource}/{action}", body={
+            "data": json.dumps(data),
+            "commit": "1" if args.commit else "0",
+        })
+
+        emit(payload, args.json)
+
+        if not args.commit and sys.stdout.isatty():
+            print("\nNothing was written. Add --commit to make it real.")
+
+    return run
+
+
+def cmd_trial_balance(args):
+    payload = request("GET", "accounting/trial-balance",
+                      {"from": getattr(args, "from"), "to": args.to})
+
+    emit(payload, args.json, "accounts",
+         ["gl_code", "name", "account_primary_type", "debit", "credit"])
+
+    if not args.json and sys.stdout.isatty():
+        state = "balanced" if payload["balanced"] else f"OUT BY {payload['difference']}"
+        print(f"\ndebits {payload['debit_total']}   credits {payload['credit_total']}   {state}")
+
+
+# ── entry point ──────────────────────────────────────────────────────────
+
+def main():
+    import argparse
+
+    p = argparse.ArgumentParser(prog="erp", description="Command line for an UltimatePOS-based ERP")
+    p.add_argument("--json", action="store_true", help="always print JSON")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("login", help="store the server and token").set_defaults(fn=cmd_login)
+    sub.add_parser("whoami", help="who this token acts as").set_defaults(fn=cmd_whoami)
+    sub.add_parser("resources", help="what can be reached").set_defaults(fn=cmd_resources)
+
+    s = sub.add_parser("schema", help="columns, filters, and what a write wants")
+    s.add_argument("resource")
+    s.set_defaults(fn=cmd_schema)
+
+    s = sub.add_parser("list", help="rows from a resource")
+    s.add_argument("resource")
+    s.add_argument("--filter", action="append", metavar="KEY=VALUE")
+    s.add_argument("--search")
+    s.add_argument("--from", dest="from")
+    s.add_argument("--to")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--offset", type=int, default=0)
+    s.add_argument("--asc", action="store_true", help="oldest first")
+    s.add_argument("--columns", help="comma separated, for the table view")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("get", help="one row by id")
+    s.add_argument("resource")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_get)
+
+    for action in ("create", "update"):
+        s = sub.add_parser(action, help=f"{action} a row (dry run unless --commit)")
+        s.add_argument("resource")
+        s.add_argument("--data", required=True, help="JSON object")
+        s.add_argument("--commit", action="store_true", help="actually write it")
+        s.set_defaults(fn=cmd_write(action))
+
+    s = sub.add_parser("trial-balance", help="whether the ledger balances")
+    s.add_argument("--from", dest="from")
+    s.add_argument("--to")
+    s.set_defaults(fn=cmd_trial_balance)
+
+    args = p.parse_args()
+
+    try:
+        args.fn(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

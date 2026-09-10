@@ -1,0 +1,5 @@
+# Nothing that could carry a token belongs in here.
+config.json
+*.token
+.env
+__pycache__/
