@@ -9,15 +9,40 @@ without --commit.
 Standard library only, so it runs anywhere python3 does with nothing to
 install.
 
-    erp login                         store the server and token
-    erp whoami                        who this token acts as
+    erp login --url <address> [--name N]   sign in to an ERP through the browser, and use it
+              [--write]               let it work, not only look
+              [--token]               paste a token made on the server instead
+    erp profiles                      the ERPs signed in to on this machine
+    erp use N                         go over to another of them
+    erp logout [N]                    forget one
+    erp set-url <address>             the ERP has moved; asks for the token again
+    erp whoami                        which ERP, and who this token acts as
+
     erp resources                     what can be reached
-    erp schema <resource>             columns, filters, and what a write wants
+    erp schema <resource>             columns, filters, and what can be done to it
     erp list <resource> [options]     rows
     erp get <resource> <id>           one row
-    erp create <resource> --data '{}' create (add --commit to actually write)
-    erp update <resource> --data '{}' update (add --commit to actually write)
+
+    erp actions [resource]            everything you may do, and what each wants
+    erp do <resource> <action> [...]  do it (a preview, unless --commit)
+    erp create|update|delete <resource> [...]     the same, shorter
+    erp bulk <resource> <action> --file rows.csv  once per row of a file
+
+    erp reports                       the reports you may run
+    erp report <name> --param k=v     one of them; --csv FILE to save its rows
+    erp gst sales|purchases --from --to
     erp trial-balance                 whether the ledger balances
+
+Which resources, actions and reports there are is the server's to say, and it
+says only what this token's user may use. Nothing about them is written here.
+
+No address is written in here: it is the one you give at login. Each ERP is kept
+as a profile, and a token goes only to the address it was entered for. One command
+can be sent to another ERP with
+
+    --profile N                       before or after the command's name
+    ERP_PROFILE=N                     the same, from the environment
+    ERP_URL=... ERP_TOKEN=...         an ERP that is not stored at all; always both
 
 Options for list:
     --filter k=v      repeatable; only columns the schema lists as filters
@@ -25,20 +50,64 @@ Options for list:
     --from / --to     date window, YYYY-MM-DD
     --limit / --offset
     --asc             oldest first (default is newest first)
+
+Options for do, create, update and delete:
+    --id N            the record, where the action is about one
+    --data JSON       the fields; --data - reads them from standard input
+    --file F          the fields from a JSON file
+    --attach k=path   a file for the field k
+    --key K           send this twice and it is still done only once (for a day)
+    --commit          actually write it
+
+bulk takes a CSV or a JSON list. A CSV column named payment.amount fills amount
+inside payment, and items.0.quantity the first line of items; an empty cell is a
+field left out. What became of each row is written next to the file as it goes,
+so the same command run again does only the rows that are not done yet. A row that
+an earlier run had already done, from this file or another, is marked repeated and
+is not done again; name the run with --key when it is a new one that looks alike.
+An update is always brought to what the file says.
+
+Anything that fails ends with a non-zero exit code.
 """
 
+import base64
+import contextlib
+import csv
+import getpass
+import hashlib
+import hmac
+import http.client
+import http.server
 import json
 import os
+import re
+import secrets
 import ssl
-import stat
 import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+
+try:
+    import fcntl
+    import termios
+except ImportError:         # Windows
+    fcntl = termios = None
 
 CONFIG_DIR = os.path.expanduser("~/.config/erp")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-TIMEOUT = 60
+TIMEOUT = 120
+
+# Login with Hidrogen. The ERP names this app's client id in its open answer at /api/cli/v1/apps.
+APP = "erp_cli"
+LOOPBACK = "127.0.0.1"      # the browser comes back here, on a port picked for the one sign-in
+LOGIN_WAIT = 300            # seconds the browser has to come back
+LOOK_AND_WORK = 'To let it do work as you:  erp login --write, and pick "Look and work" on the page.'
+KEYCHAIN = "erp"            # the keyring service; the name is the profile's
 
 
 def ssl_context():
@@ -93,98 +162,799 @@ def ssl_context():
 SSL_CONTEXT = None
 
 
-# ── configuration ────────────────────────────────────────────────────────
+# ── which ERP ────────────────────────────────────────────────────────────
 
-def load_config():
+class Target:
+    """An ERP and the token that was entered for it. `profile` is None when both came
+    from the environment. A token got through the browser also has a refresh token, and
+    the client id that renews it."""
+
+    def __init__(self, base, token, profile=None, refresh=None, client_id=None):
+        self.base, self.token, self.profile = base, token, profile
+        self.refresh, self.client_id = refresh, client_id
+
+
+PROFILE = None      # --profile
+TARGET = None       # settled once a run, so that `erp use` in another window cannot turn a bulk half way
+
+
+def address(text):
+    """An address as it is kept, or the end of the run with the reason."""
+    text = text.strip()
+    if "://" not in text:
+        text = "https://" + text
     try:
-        with open(CONFIG_PATH) as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        die("Not configured yet. Run:  erp login")
-    except json.JSONDecodeError:
-        die(f"{CONFIG_PATH} is not valid JSON. Fix or delete it, then run: erp login")
-
-
-def save_config(cfg):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-
-    # Written 0600 before anything goes into it, so the token is never briefly
-    # readable by other accounts on the machine.
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(cfg, fh, indent=2)
-
-
-def cmd_login(args):
-    base = input("ERP base URL (e.g. https://erp.example.com): ").strip().rstrip("/")
-
-    if not base:
-        die("No URL given.")
-
-    if not base.startswith("https://"):
+        u = urllib.parse.urlsplit(text)
+        host, port = (u.hostname or "").lower(), u.port
+    except ValueError:
+        host = ""
+    if not host or not re.fullmatch(r"[!-\[\]-~]+", text):
+        die("That is not an address. It looks like  https://erp.example.com")
+    if "@" in u.netloc:
+        die("Leave the name and password out of the address.")
+    if u.query or u.fragment:
+        die("Give the address of the site itself, without what comes after ? or #.")
+    if u.scheme != "https" and not (u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
         # The token travels on every request. Over http it travels in the clear.
         die("Refusing a non-https URL: the token would be sent unencrypted.")
 
-    print("\nIssue a token on the ERP server with:")
-    print("  php artisan erp:token issue --user=<username>\n")
+    at = f"[{host}]" if ":" in host else host
+    if port is not None and port != {"https": 443, "http": 80}[u.scheme]:
+        at += f":{port}"
+    return f"{u.scheme}://{at}{u.path.rstrip('/')}"
 
-    token = input("Paste the token: ").strip()
 
-    if not token:
-        die("No token given.")
+def name_for(base):
+    """What a profile is called when nobody says: erp.example.com, or example.com-erp."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", base.split("://", 1)[-1]).strip("-.") or "default"
 
-    save_config({"base": base, "token": token})
-    print(f"\nSaved to {CONFIG_PATH} (readable only by you).")
+
+def good_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name):
+        die("A profile's name is letters, digits, dots, dashes and underscores.")
+    return name
+
+
+def read_store():
+    """{"current": name or None, "profiles": {name: {"base":, "token":}}}"""
+    store = {"version": 2, "current": None, "profiles": {}}
+    broken = f"{CONFIG_PATH} is not valid. Fix or delete it, then run: erp login"
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            if os.name == "posix" and os.fstat(fh.fileno()).st_mode & 0o077:
+                with contextlib.suppress(OSError):
+                    os.chmod(CONFIG_PATH, 0o600)
+            found = json.load(fh)
+    except FileNotFoundError:
+        return store
+    except OSError as exc:
+        die(f"Cannot read {CONFIG_PATH}: {exc.strerror}")
+    except ValueError:
+        die(broken)
+    if not isinstance(found, dict):
+        die(broken)
+
+    if "profiles" not in found:
+        # As it was when there was one ERP and no names: {"base":, "token":}
+        if found.get("base") and found.get("token"):
+            name = name_for(str(found["base"]))
+            store["profiles"][name] = {"base": found["base"], "token": found["token"]}
+            store["current"] = name
+        return store
+
+    if found.get("version") != 2:
+        die(f"{CONFIG_PATH} was written by another version of erp. Bring this one up to date.")
+    profiles = found["profiles"]
+    if not isinstance(profiles, dict) or not all(
+            isinstance(p, dict) and isinstance(p.get("base"), str)
+            and (isinstance(p.get("token"), str) or p.get("keyring") is True) for p in profiles.values()):
+        die(broken)
+    current = found.get("current")
+    if current is not None and not isinstance(current, str):
+        die(broken)
+    found["current"] = current
+    return found
+
+
+@contextlib.contextmanager
+def changed_store():
+    """Reads the file, lets it be changed, and puts the new one in its place in one step.
+    A token cannot be read back from the ERP, so a run that is stopped, or two at the same
+    moment, must not lose one."""
+    try:
+        os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+        lock = os.open(os.path.join(CONFIG_DIR, "config.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError as exc:
+        die(f"Cannot write in {CONFIG_DIR}: {exc.strerror}")
+    try:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        store = read_store()
+        yield store
+
+        path = os.path.realpath(CONFIG_PATH)
+        # mkstemp makes the file 0600, before anything goes into it.
+        fd, new = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(store, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(new, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(new)
+            raise
+    except OSError as exc:
+        die(f"Cannot write {CONFIG_PATH}: {exc.strerror}. Nothing in it was changed.")
+    finally:
+        os.close(lock)
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def profile_of(store, name):
+    if name not in store["profiles"]:
+        known = ", ".join(sorted(store["profiles"]))
+        die(f"No profile called {name}. " + (f"There is: {known}" if known else "None is stored. Run:  erp login"))
+    return store["profiles"][name]
+
+
+def chosen(store):
+    """The name of the stored profile meant, or None: --profile, then ERP_PROFILE, then the one in use."""
+    return PROFILE or env("ERP_PROFILE") or store["current"]
+
+
+def target():
+    """The ERP this run talks to."""
+    global TARGET
+    if TARGET:
+        return TARGET
+
+    url, token = env("ERP_URL"), env("ERP_TOKEN")
+    if PROFILE and (url or token):
+        print(f"Using the profile {PROFILE}. ERP_URL and ERP_TOKEN are set too and are left aside.", file=sys.stderr)
+    elif url or token:
+        if env("ERP_PROFILE"):
+            die("ERP_PROFILE is set, and ERP_URL or ERP_TOKEN as well. Which ERP is meant? Unset one of them.")
+        if not url:
+            die("ERP_TOKEN is set without ERP_URL. A token belongs to one address, so set both.")
+        if not token:
+            die("ERP_URL is set without ERP_TOKEN. The stored token belongs to another address and is not sent there. "
+                "Set both, or:  erp login --url " + address(url))
+        TARGET = Target(address(url), good_token(token))
+        return TARGET
+
+    store = read_store()
+    name = chosen(store)
+    if not name:
+        die("No ERP is in use. Pick one:  erp use " + " | ".join(sorted(store["profiles"])) if store["profiles"]
+            else "Not configured yet. Run:  erp login")
+    kept = profile_of(store, name)
+    tokens = tokens_of(name, kept)
+    TARGET = Target(address(kept["base"]), tokens["token"], name, tokens.get("refresh_token"), kept.get("client_id"))
+    return TARGET
+
+
+# ── where tokens are kept ────────────────────────────────────────────────
+
+def keychain():
+    """The keyring module, when this Python has it: the system's own keychain."""
+    try:
+        import keyring
+        return keyring
+    except Exception:
+        return None
+
+
+def tokens_of(name, kept):
+    """{"token":, "refresh_token":} of a stored profile, from the keychain when they are kept there."""
+    if not kept.get("keyring"):
+        return {"token": kept["token"], "refresh_token": kept.get("refresh_token")}
+    ring, found = keychain(), None
+    try:
+        found = json.loads(ring.get_password(KEYCHAIN, name) or "null") if ring else None
+    except Exception:
+        pass
+    if not isinstance(found, dict) or not isinstance(found.get("token"), str):
+        die(f"The tokens of {name} are kept in the system's keychain and could not be read from it. "
+            f"Run:  erp login --name {name} --url {kept['base']}")
+    return found
+
+
+def keep_tokens(store, name, base, got, client_id):
+    """Puts a sign-in through the browser into the store being changed: the tokens in the
+    keychain when there is one, else in the file. Whether the keychain took them."""
+    profile = {"base": base, "client_id": client_id, "expires_at": got.get("expires_at")}
+    secret = {"token": got["token"], "refresh_token": got.get("refresh_token")}
+    ring = keychain()
+    if ring:
+        try:
+            ring.set_password(KEYCHAIN, name, json.dumps(secret))
+            store["profiles"][name] = {**profile, "keyring": True}
+            return True
+        except Exception:
+            pass
+    store["profiles"][name] = {**profile, **secret}
+    return False
+
+
+def forget_tokens(name, kept):
+    """A profile's tokens out of the keychain, when they were there."""
+    if kept and kept.get("keyring") and keychain():
+        with contextlib.suppress(Exception):
+            keychain().delete_password(KEYCHAIN, name)
+
+
+def say_where():
+    """Before something is written, for a person to see."""
+    if sys.stderr.isatty():
+        at = target()
+        print(f"Writing to {at.base} ({'profile ' + at.profile if at.profile else 'from the environment'})", file=sys.stderr)
+
+
+# ── signing in ───────────────────────────────────────────────────────────
+
+def good_token(token):
+    if not re.fullmatch(r"[!-~]+", token):
+        die("That is not a token: it has spaces or strange characters in it. Copy it again, whole.")
+    return token
+
+
+def read_secret(prompt):
+    """A line from the terminal, not shown. The usual way of asking for a password stops at
+    1024 characters on a Mac, and a token can be longer than that."""
+    if termios is None:
+        return getpass.getpass(prompt)
+    fd = sys.stdin.fileno()
+    was = termios.tcgetattr(fd)
+    now = termios.tcgetattr(fd)
+    now[3] &= ~(termios.ECHO | termios.ICANON)
+    now[6][termios.VMIN], now[6][termios.VTIME] = 1, 0
+    print(prompt, end="", file=sys.stderr, flush=True)
+    typed = bytearray()
+    try:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, now)
+        while True:
+            got = os.read(fd, 1)
+            if got in (b"", b"\n", b"\r", b"\x04"):
+                break
+            if got in (b"\x7f", b"\x08"):
+                del typed[-1:]
+            elif got == b"\x15":
+                typed.clear()
+            else:
+                typed += got
+        # Some terminals put marks around what is pasted.
+        return re.sub(rb"\x1b\[20[01]~", b"", bytes(typed)).decode(errors="replace")
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, was)
+        print(file=sys.stderr)
+
+
+def ask_token():
+    if sys.stdin.isatty():
+        print("\nIssue a token on the ERP's server with:", file=sys.stderr)
+        print("  php artisan erp:token issue --user=<username>\n", file=sys.stderr)
+        token = read_secret("Paste the token (it will not be shown): ").strip()
+    else:
+        token = sys.stdin.readline().strip()
+    return good_token(token) if token else die("No token given.")
+
+
+def what_came(status, headers, raw):
+    """What an address answered with, in words."""
+    if 300 <= status < 400:
+        return f"HTTP {status}, sending us on to {printable(headers.get('Location') or 'nowhere')}"
+    text = raw.decode(errors="replace")
+    try:
+        data = json.loads(text)
+        said = data.get("message") if isinstance(data, dict) else None
+        return f"HTTP {status} and JSON" + (f' saying "{printable(said)}"' if isinstance(said, str) and said else " that is not this API's")
+    except ValueError:
+        pass
+    title = re.search(r"<title[^>]*>(.*?)</title", text, re.I | re.S)
+    if title or "<html" in text.lower():
+        return f"HTTP {status} and a web page" + (f' called "{printable(title.group(1))}"' if title and title.group(1).strip() else "")
+    return f"HTTP {status} and {len(raw)} bytes of {printable(headers.get('Content-Type') or 'something unnamed')}"
+
+
+def printable(text):
+    return "".join(c for c in " ".join(str(text).split()) if c.isprintable())[:200]
+
+
+def answers_as_api(base):
+    """The address has to answer as this API before a token is asked for or sent."""
+    try:
+        status, headers, raw = fetch("GET", base + "/api/cli/v1/whoami")
+    except ApiError as exc:
+        die(f"{exc}\nNothing was saved.")
+    try:
+        ours = status == 401 and json.loads(raw).get("message") == "Unauthenticated."
+    except (ValueError, AttributeError):
+        ours = False
+    if not ours:
+        more = "Give the address the ERP opens at in a browser, with no /login or /api on the end. If that is what you gave, its command line API is not installed."
+        if 300 <= status < 400:
+            more = "If that is where your ERP is now, sign in with that address."
+        die(f"{base} does not answer as this API. It gave {what_came(status, headers, raw)}.\n{more}\n"
+            "No token was sent, and nothing was saved.")
+
+
+def sign_in(base, token=None, checked=False):
+    """(who, token)."""
+    if not checked:
+        answers_as_api(base)
+    token = token or ask_token()
+    try:
+        who = call("GET", "whoami", at=Target(base, token))
+    except ApiError as exc:
+        die(("The ERP did not take the token. It may be revoked, expired, or cut short, or be another ERP's."
+             if exc.status == 401 else str(exc)) + "\nNothing was saved.")
+    if not who.get("username") or not who.get("business_id"):
+        die(f"{base} did not say who this token is. Nothing was saved.")
+    return who, token
+
+
+def app_client(base):
+    """This app's client id on that ERP, or None when it does not offer Login with Hidrogen."""
+    try:
+        status, _, raw = fetch("GET", base + "/api/cli/v1/apps")
+    except ApiError as exc:
+        die(f"{exc}\nNothing was saved.")
+    try:
+        found = json.loads(raw)["apps"][APP]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return found if status == 200 and type(found) is int and found > 0 else None
+
+
+def token_answer(status, raw):
+    """{"token":, "refresh_token":, "expires_at":} from what /oauth/token said, or None."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if status != 200 or not isinstance(data, dict):
+        return None
+    token, refresh, lasts = data.get("access_token"), data.get("refresh_token"), data.get("expires_in")
+    if not all(isinstance(t, str) and re.fullmatch(r"[!-~]+", t) for t in (token, refresh)):
+        return None
+    return {"token": token, "refresh_token": refresh,
+            "expires_at": int(time.time()) + lasts if type(lasts) is int else None}
+
+
+def browser_sign_in(base, client_id, scope):
+    """(who, tokens), through the person's own browser: the ERP's sign-in and consent page,
+    then back to a port on this machine that listens for this one sign-in (OAuth code with
+    PKCE). No password and no token passes through here on the way."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(32)
+    outcome, done, one = {}, threading.Event(), threading.Lock()
+
+    def finish(code):
+        """The code for tokens, at this ERP's own /oauth/token and nowhere else."""
+        try:
+            status, headers, raw = fetch("POST", base + "/oauth/token", body={
+                "grant_type": "authorization_code", "client_id": str(client_id), "redirect_uri": redirect,
+                "code_verifier": verifier, "code": code})
+        except ApiError as exc:
+            return f"{exc}"
+        got = token_answer(status, raw)
+        if not got:
+            return f"{base} did not give a token for the sign-in. It gave {what_came(status, headers, raw)}."
+        try:
+            who = call("GET", "whoami", at=Target(base, got["token"]))
+        except ApiError as exc:
+            return f"{base} did not take its own new token: {exc}"
+        if not who.get("username") or not who.get("business_id"):
+            return f"{base} did not say who this token is."
+        outcome["who"], outcome["tokens"] = who, got
+
+    class Callback(http.server.BaseHTTPRequestHandler):
+        # A browser often opens a connection it never uses; that must not keep the door shut.
+        timeout = 10
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            with one:
+                self.answer()
+
+        def answer(self):
+            asked = urllib.parse.urlsplit(self.path)
+            if asked.path != "/callback" or done.is_set():
+                return self.page(404, "Nothing here.")
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(asked.query).items() if len(v) == 1}
+            if not hmac.compare_digest(query.get("state", "").encode(), state.encode()):
+                outcome["error"] = "The browser came back from a sign-in this erp login did not start."
+                self.page(400, "This sign-in was not started here, and nothing was connected. You can close this tab.")
+            elif "code" not in query:
+                outcome["error"] = "You did not allow it, so erp is not connected."
+                self.page(200, "Not connected. You can close this tab.")
+            else:
+                outcome["error"] = finish(query["code"])
+                if outcome["error"]:
+                    self.page(502, "It could not be connected. The command line says why. You can close this tab.")
+                else:
+                    self.page(200, "Connected. You can close this tab.")
+            done.set()
+
+        def page(self, status, text):
+            raw = (f"<!doctype html><meta charset=utf-8><title>erp</title>"
+                   f"<p style=\"font:16px sans-serif;margin:3em\">{text}</p>").encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(raw)
 
     try:
-        who = request("GET", "whoami")
-        print(f"Signed in as {who['username']} · {who['business']} (business {who['business_id']}).")
-    except SystemExit:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        print(f"Saved, but the check failed: {exc}", file=sys.stderr)
+        server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Callback)
+    except OSError as exc:
+        die(f"Cannot listen on this machine for the browser to come back: {exc.strerror}. Or sign in with:  erp login --token")
+    redirect = f"http://{LOOPBACK}:{server.server_port}/callback"
+    url = base + "/oauth/authorize?" + urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": scope,
+        "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
+
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
+    try:
+        print(f"Opening your browser to connect to {base}. If it does not open, go to:\n  {url}", file=sys.stderr)
+        if "write" in scope.split():
+            print('The page starts on "Only look": pick "Look and work" there, then Allow.', file=sys.stderr)
+        print("Waiting for you to allow it there (up to 5 minutes)...", file=sys.stderr, flush=True)
+        with contextlib.suppress(Exception):
+            import webbrowser
+            webbrowser.open(url)
+        if not done.wait(LOGIN_WAIT):
+            die("The browser did not come back within 5 minutes. Nothing was saved. Run erp login again.")
+    finally:
+        server.shutdown()
+        server.server_close()
+    if outcome.get("error"):
+        die(f"{outcome['error']}\nNothing was saved.")
+    return outcome["who"], outcome["tokens"]
+
+
+def signed_in(who):
+    print(f"Signed in as {who['username']} · {who.get('business')} (business {who['business_id']}).")
+    if env("ERP_URL") or env("ERP_TOKEN") or env("ERP_PROFILE"):
+        print("Note: ERP_URL, ERP_TOKEN or ERP_PROFILE is set in this shell, and goes before what is stored.", file=sys.stderr)
+
+
+def cmd_login(args):
+    store = read_store()
+    if args.name and args.profile and args.name != args.profile:
+        die("--name and --profile say two different things.")
+    name = args.name or args.profile
+    if name:
+        good_name(name)
+    known = store["profiles"].get(name or store["current"], {}).get("base")
+
+    url = args.url
+    if not url:
+        url = input(f"ERP address [{known}]: " if known else "ERP address (as in the browser): ").strip() or known
+    if not url:
+        die("No address given.")
+    base = address(url)
+
+    at = {n: address(p["base"]) for n, p in store["profiles"].items()}
+    if name:
+        if at.get(name, base) != base:
+            die(f"{name} is {at[name]}. Pick another --name, or forget it first:  erp logout {name}")
+    else:
+        same = sorted(n for n in at if at[n] == base)
+        if store["current"] in same:
+            same = [store["current"]]
+        if len(same) > 1:
+            die(f"{base} is stored as {', '.join(same)}. Say which with --name, or give a new name.")
+        name = same[0] if same else name_for(base)
+        if not same and name in at:
+            die(f"The name {name} is taken by {at[name]}. Give one with --name.")
+
+    if args.token and args.write:
+        die("--write is for signing in through the browser. A pasted token can do what it was made to do.")
+    # A token piped in, as in  erp login --url X --name shop < token.txt, is taken as with --token.
+    # Nothing to read (standard input already at its end) leaves the browser.
+    piped = None
+    if not args.token and not sys.stdin.isatty():
+        piped = sys.stdin.readline().strip() or None
+        if piped and args.write:
+            die("--write is for signing in through the browser. A pasted token can do what it was made to do.")
+    client_id = None
+    if not args.token and not piped:
+        answers_as_api(base)
+        client_id = app_client(base)
+        if client_id is None:
+            print(f"{base} does not offer Login with Hidrogen to the command line yet; its administrator can turn it on "
+                  "with:  php artisan erp:apps sync\nSign in with a token instead.", file=sys.stderr)
+    if client_id is None:
+        who, token = sign_in(base, good_token(piped) if piped else None, checked=not args.token and not piped)
+    else:
+        who, got = browser_sign_in(base, client_id, "app read write" if args.write else "app read")
+
+    with changed_store() as store:
+        # Looked at again under the lock: another login may have taken the name meanwhile.
+        taken = store["profiles"].get(name)
+        if taken and address(taken["base"]) != base:
+            die(f"{name} was saved for {taken['base']} while this login ran. Nothing was saved. Run it again with another --name.")
+        forget_tokens(name, taken)
+        if client_id is None:
+            store["profiles"][name] = {"base": base, "token": token}
+            in_keychain = False
+        else:
+            in_keychain = keep_tokens(store, name, base, got, client_id)
+        store["current"] = name
+    if in_keychain:
+        print(f"Saved as the profile {name}, now in use: {base}\n(the tokens are in the system's keychain)")
+    else:
+        print(f"Saved as the profile {name}, now in use: {base}\n({CONFIG_PATH}, readable only by you)")
+        if client_id is not None:
+            print("The tokens are in that file because this Python has no keyring module; "
+                  "python3 -m pip install keyring keeps them in the system's keychain.", file=sys.stderr)
+    signed_in(who)
+    if client_id is not None:
+        # The page starts on Only look, whatever was asked, so say what the person allowed.
+        if "write" in (who.get("scopes") or []):
+            print("This connection may look and work.")
+        else:
+            print(f"This connection may only look. {LOOK_AND_WORK}")
+
+
+def cmd_set_url(args):
+    """The same ERP at another address.
+
+    The token was entered for the old address. Whoever answers at the new one could be
+    anybody, so it is asked for again, unless the caller says in so many words to take it
+    along. A token is a row in the ERP's own database and does not know what the site is
+    called: the same one goes on working after a move."""
+    base = address(args.url)
+    store = read_store()
+    name = chosen(store) or die("No ERP is in use. Run:  erp login")
+    kept = profile_of(store, name)
+    was = address(kept["base"])
+    if base == was:
+        return print(f"{name} is already at {base}.")
+
+    tokens = tokens_of(name, kept)
+    who, token = sign_in(base, tokens["token"] if args.keep_token else None)
+    new = name
+    with changed_store() as store:
+        now = store["profiles"].get(name)
+        if not now or address(now["base"]) != was:
+            die(f"{name} was changed by another erp while this ran. Nothing was saved. Look:  erp profiles")
+        # A profile called after its old address would go on naming the wrong ERP.
+        if name == name_for(was) and name_for(base) not in store["profiles"]:
+            new = name_for(base)
+        forget_tokens(name, store["profiles"].pop(name, None))
+        if args.keep_token and kept.get("client_id"):
+            # A sign-in through the browser goes along whole, so that it can still be renewed.
+            keep_tokens(store, new, base, {**tokens, "expires_at": kept.get("expires_at")}, kept["client_id"])
+        else:
+            store["profiles"][new] = {"base": base, "token": token}
+        if store["current"] == name:
+            store["current"] = new
+    print(f"{name}: {was} -> {base}" + (f"\nThe profile is now called {new}." if new != name else ""))
+    signed_in(who)
+
+
+def cmd_profiles(args):
+    store = read_store()
+    rows = [{"profile": n, "address": p["base"], "in_use": "yes" if n == store["current"] else ""}
+            for n, p in sorted(store["profiles"].items())]
+    emit({"current": store["current"], "profiles": rows}, args.json, "profiles")
+    if env("ERP_URL"):
+        print(f"ERP_URL is set in this shell, so commands here go to {env('ERP_URL')}.", file=sys.stderr)
+    elif env("ERP_PROFILE"):
+        print(f"ERP_PROFILE is set in this shell, so commands here go to {env('ERP_PROFILE')}.", file=sys.stderr)
+
+
+def cmd_use(args):
+    with changed_store() as store:
+        base = profile_of(store, args.name)["base"]
+        store["current"] = args.name
+    print(f"Now using {args.name}: {base}")
+    if env("ERP_URL") or env("ERP_PROFILE"):
+        print("Note: ERP_URL or ERP_PROFILE is set in this shell, and goes before what is stored.", file=sys.stderr)
+
+
+def cmd_logout(args):
+    if args.name and args.profile and args.name != args.profile:
+        die("Two different profiles are named.")
+    with changed_store() as store:
+        name = args.name or chosen(store) or die("No ERP is in use. Name the one to forget:  erp logout N")
+        kept = profile_of(store, name)
+        base = kept["base"]
+        forget_tokens(name, kept)
+        del store["profiles"][name]
+        if store["current"] == name:
+            store["current"] = None
+        left = sorted(store["profiles"])
+        current = store["current"]
+    if kept.get("client_id"):
+        print(f"Forgot {name} ({base}) on this machine. To end the connection itself, Disconnect it on the ERP's "
+              "Connected apps page.")
+    else:
+        print(f"Forgot {name} ({base}) on this machine. The token itself works until it expires or is revoked on the server:\n"
+              "  php artisan erp:token revoke --id=<id>")
+    if left and not current:
+        # Not changed over by itself: the next thing written would go into other books.
+        print("No ERP is in use now. Pick one:  erp use " + " | ".join(left))
 
 
 # ── transport ────────────────────────────────────────────────────────────
 
+class ApiError(Exception):
+    """What went wrong. `unsure`: the API itself did not say no, so a write that was
+    being made may have gone through. `passing`: worth asking again in a moment."""
+
+    def __init__(self, message, status=None, unsure=False, passing=False):
+        super().__init__(message)
+        self.status = status
+        self.unsure = unsure
+        self.passing = passing
+
+
 def request(method, path, params=None, body=None):
-    cfg = load_config()
-    url = f"{cfg['base']}/api/cli/v1/{path}"
+    try:
+        return call(method, path, params, body)
+    except ApiError as exc:
+        die(str(exc))
+
+
+def call(method, path, params=None, body=None, at=None):
+    """One call. Waits and goes on when the server says to slow down, and renews a token
+    got through the browser once when its day is over. A 401 is said before anything is
+    done, so asking again does nothing twice."""
+    at = at or target()
+    renewed, attempt = False, 0
+    while True:
+        try:
+            return call_once(method, path, params, body, at)
+        except ApiError as exc:
+            if exc.status == 401 and not renewed and at.profile and at.refresh and at.client_id:
+                renewed = True
+                renew(at)
+                continue
+            if exc.status != 429 or attempt == 5:
+                raise
+            attempt += 1
+            print(f"The server asks to wait {exc.wait}s.", file=sys.stderr)
+            time.sleep(exc.wait)
+
+
+def ended(at):
+    return ApiError(f"Connection ended. Run erp login again.\n  erp login --name {at.profile} --url {at.base}", 401)
+
+
+def renew(at):
+    """A new pair for the refresh token, from the ERP the profile is for. A refresh token is good
+    once, so this is done under the store's lock: a run that finds it already renewed by another
+    takes the new pair from the store."""
+    with changed_store() as store:
+        kept = store["profiles"].get(at.profile)
+        if not kept or address(kept["base"]) != at.base or kept.get("client_id") != at.client_id:
+            raise ended(at)
+        now = tokens_of(at.profile, kept)
+        if now["token"] != at.token:
+            at.token, at.refresh = now["token"], now.get("refresh_token")
+            return
+        status, headers, raw = fetch("POST", at.base + "/oauth/token", body={
+            "grant_type": "refresh_token", "refresh_token": at.refresh, "client_id": str(at.client_id)})
+        got = token_answer(status, raw)
+        if not got:
+            if 400 <= status < 500 and status != 429:
+                at.refresh = None
+                raise ended(at)
+            raise ApiError(f"{at.base} could not renew the connection just now ({what_came(status, headers, raw)}). "
+                           "Try again in a moment.", status, passing=True)
+        keep_tokens(store, at.profile, at.base, got, at.client_id)
+        at.token, at.refresh = got["token"], got["refresh_token"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Python follows a redirect and takes the Authorization header along, to whichever
+    host it names. The token is for one address only."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def fetch(method, url, token=None, body=None):
+    """(status, headers, raw). The only place anything leaves this machine."""
+    global SSL_CONTEXT
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(body).encode() if body else None, method=method)
+    req.add_header("Accept", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+
+    handlers = [NoRedirect]
+    if url.startswith("https:"):
+        if SSL_CONTEXT is None:
+            SSL_CONTEXT = ssl_context()
+        handlers.append(urllib.request.HTTPSHandler(context=SSL_CONTEXT))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))  # this very machine, so no proxy in between
+    base = url.split("/api/cli/v1/")[0]
+
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=TIMEOUT) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.headers, exc.read()
+        except (OSError, http.client.HTTPException) as broke:
+            raise ApiError(f"Lost the connection to {base}: {broke}", None, True, True)
+    except urllib.error.URLError as exc:
+        raise ApiError(f"Could not reach {base}: {exc.reason}", None, True, True)
+    except (OSError, http.client.HTTPException) as exc:  # the line dropped, or it took too long
+        raise ApiError(f"Lost the connection to {base}: {exc}", None, True, True)
+    except ValueError as exc:
+        raise ApiError(f"Could not ask {base}: {exc}")
+
+
+def call_once(method, path, params=None, body=None, at=None):
+    at = at or target()
+    url = f"{at.base}/api/cli/v1/{path}"
 
     if params:
         clean = {k: v for k, v in params.items() if v is not None}
         if clean:
             url += "?" + urllib.parse.urlencode(clean)
 
-    data = urllib.parse.urlencode(body).encode() if body else None
+    status, headers, raw = fetch(method, url, at.token, body)
 
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {cfg['token']}")
-    req.add_header("Accept", "application/json")
+    # A wrong base URL does not fail. It reaches the ERP's own web front end,
+    # which answers a signed-out request with the login page, and a stack
+    # trace about JSON tells nobody that.
+    not_api = (f"{at.base} answered with a web page rather than the API.\n"
+               "The address should be the site root, with no /api on the end, "
+               "and the CLI routes have to be deployed there.\n"
+               "Change it with:  erp set-url <address>")
 
-    global SSL_CONTEXT
-    if SSL_CONTEXT is None:
-        SSL_CONTEXT = ssl_context()
+    if status == 429:
+        error = ApiError("Too many requests", 429)
+        retry = headers.get("Retry-After")
+        error.wait = min(int(retry), 120) if str(retry or "").isdigit() else 15
+        raise error
+
+    if 300 <= status < 400:
+        raise ApiError(f"{at.base} wants to send us on to {printable(headers.get('Location') or 'nowhere')}. "
+                       "That was not followed, and the token was not sent there.\n"
+                       "If the ERP has moved:  erp set-url <its new address>", status, True)
 
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT, context=SSL_CONTEXT) as resp:
-            payload = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode(errors="replace")
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            die(f"HTTP {exc.code} from the server:\n{raw[:400]}")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError
+    except ValueError:
+        # Something between here and the ERP answered for it: a gateway that gave up
+        # waiting says 504 while the ERP goes on working.
+        writing = (body or {}).get("commit") == "1"
+        said = f"{at.base} answered HTTP {status} with a page instead of the API's answer. Is the address right?"
+        raise ApiError(said if writing else (f"HTTP {status}. " if status != 200 else "") + not_api,
+                       status, True, status >= 500)
 
-        if exc.code == 401:
-            die("Token rejected. It may be revoked or expired — issue a new one and run: erp login")
+    if status == 401 and at.client_id:
+        raise ended(at)
+    if status == 401:
+        raise ApiError(f"Token rejected by {at.base}. It may be revoked or expired. Issue a new one and "
+                       + (f"run:  erp login --name {at.profile} --url {at.base}" if at.profile else "set ERP_TOKEN to it."), 401)
 
-        die(payload.get("message") or f"HTTP {exc.code}")
-    except urllib.error.URLError as exc:
-        die(f"Could not reach {cfg['base']}: {exc.reason}")
-
-    if not payload.get("success", True):
-        die(payload.get("message", "The server refused the request."))
+    # A look-only Login with Hidrogen connection asked to work: say how to get one that may.
+    missing = payload.get("missing")
+    wanted = missing.get("scope") if isinstance(missing, dict) else None
+    if status == 403 and at.client_id and isinstance(wanted, list) and any(str(w).startswith("write") for w in wanted):
+        raise ApiError(f"{payload.get('message') or 'HTTP 403'}\n{LOOK_AND_WORK}", 403)
+    if status != 200 or not payload.get("success", True):
+        raise ApiError(payload.get("message") or f"HTTP {status}", status, status >= 500, status in (502, 503, 504))
 
     return payload
 
@@ -213,6 +983,9 @@ def emit(payload, as_json, table_key=None, columns=None):
     widths = {c: max(len(str(c)), *(len(str(r.get(c, ""))) for r in rows)) for c in cols}
     widths = {c: min(w, 40) for c, w in widths.items()}
 
+    rows = [{**r, **{c: ", ".join(map(str, r[c])) for c in cols if isinstance(r.get(c), list)}} for r in rows]
+    widths = {c: min(40, max(widths[c], *(len(str(r.get(c, ""))) for r in rows))) for c in cols}
+
     print("  ".join(str(c).ljust(widths[c]) for c in cols))
     print("  ".join("-" * widths[c] for c in cols))
 
@@ -227,27 +1000,23 @@ def emit(payload, as_json, table_key=None, columns=None):
 # ── commands ─────────────────────────────────────────────────────────────
 
 def cmd_whoami(args):
-    emit(request("GET", "whoami"), args.json)
+    who, at = request("GET", "whoami"), target()
+    emit(dict(who, profile=at.profile, address=at.base), args.json)
 
 
 def cmd_resources(args):
     emit(request("GET", "resources"), args.json, "resources",
-         ["resource", "label", "writable"])
+         ["resource", "label", "readable", "actions"])
 
 
 def cmd_schema(args):
-    emit(request("GET", f"schema/{args.resource}"), args.json)
+    emit(request("GET", "schema/" + seg(args.resource)), args.json)
 
 
 def cmd_list(args):
-    filters = {}
-    for pair in args.filter or []:
-        if "=" not in pair:
-            die(f"--filter wants key=value, got: {pair}")
-        k, v = pair.split("=", 1)
-        filters[k] = v
+    filters = dict(pairs(args.filter, "--filter"))
 
-    payload = request("GET", f"list/{args.resource}", {
+    payload = request("GET", "list/" + seg(args.resource), {
         "filters": json.dumps(filters) if filters else None,
         "search": args.search,
         "from": getattr(args, "from"),
@@ -261,27 +1030,354 @@ def cmd_list(args):
 
 
 def cmd_get(args):
-    emit(request("GET", f"get/{args.resource}/{args.id}"), args.json)
+    emit(request("GET", "get/" + seg(args.resource) + "/" + seg(args.id)), args.json)
 
 
-def cmd_write(action):
-    def run(args):
+def fields_text(fields, indent="    "):
+    """A field list for a person to read."""
+    for name, f in (fields or {}).items():
+        kind = f["type"] + (f" of {f['of']}" if f.get("of") else "")
+        if f.get("in"):
+            kind += ": " + ", ".join(map(str, f["in"]))
+        print(f"{indent}{name}{' *' if f.get('required') else ''}  ({kind})"
+              + (f"  {f['note']}" if f.get("note") else ""))
+        fields_text(f.get("fields"), indent + "    ")
+
+
+def cmd_actions(args):
+    payload = request("GET", "actions", {"resource": args.resource})
+
+    if args.json or not sys.stdout.isatty():
+        return emit(payload, True)
+
+    if not args.resource:
+        return emit(payload, False, "actions", ["resource", "action", "label"])
+
+    for a in payload["actions"]:
+        print(f"\nerp do {a['resource']} {a['action']}   {a['label']}")
+        fields_text(a.get("input"))
+        if a.get("note"):
+            print(f"    {a['note']}")
+        if a.get("destructive"):
+            print(f"    Removes: {a['destructive']['removes']}\n    Undo: {a['destructive']['undo']}")
+    print("\n* required" if payload["actions"] else f"Nothing you may do to {args.resource}.")
+
+
+def read_json(text, where):
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        die(f"{where} is not valid JSON: {exc}")
+    return data
+
+
+def read_file(path, mode="r", **kw):
+    try:
+        with open(path, mode, **kw) as fh:
+            return fh.read()
+    except OSError as exc:
+        die(f"Cannot read {path}: {exc.strerror}")
+
+
+def pairs(items, flag):
+    for pair in items or []:
+        if "=" not in pair:
+            die(f"{flag} wants key=value, got: {pair}")
+        yield pair.split("=", 1)
+
+
+def given_data(args):
+    if args.data is not None and args.file:
+        die("Give --data or --file, not both.")
+    if args.file:
+        data = read_json(read_file(args.file, encoding="utf-8-sig"), args.file)
+    elif args.data is not None:
+        data = read_json(sys.stdin.read() if args.data == "-" else args.data, "--data")
+    else:
+        data = {}
+    if not isinstance(data, dict):
+        die("The data must be one JSON object. For many at once:  erp bulk")
+
+    for field, path in pairs(args.attach, "--attach"):
+        data[field] = {"name": os.path.basename(path),
+                       "content_base64": base64.b64encode(read_file(path, "rb")).decode()}
+    if args.id is not None:
+        data["id"] = args.id
+    return data
+
+
+def seg(text):
+    """One piece of a path, so that a name with / ? or # in it stays within it."""
+    return urllib.parse.quote(str(text), safe="")
+
+
+def write_path(resource, action):
+    return "write/" + seg(resource) + "/" + seg(action)
+
+
+def send(resource, action, data, commit, key=None):
+    body = {"data": json.dumps(data), "commit": "1" if commit else "0"}
+    if key:
+        body["idempotency_key"] = key
+    return call("POST", write_path(resource, action), body=body)
+
+
+def cmd_do(args):
+    data = given_data(args)
+    # One is made up when none is given, so that a lost answer can be asked for again.
+    key = args.key or (str(uuid.uuid4()) if args.commit else None)
+    if args.commit:
+        say_where()
+
+    try:
+        payload = send(args.resource, args.action, data, args.commit, key)
+    except ApiError as exc:
+        if args.commit and exc.unsure:
+            die(f"{exc}\nIt may or may not have been saved. The same command with  --key {key}  is safe: "
+                "it finishes the work or shows what was done, and never does it twice.")
+        die(str(exc))
+
+    emit(payload, args.json)
+
+    if payload.get("ignored_fields"):
+        print("Ignored, not a field of this: " + ", ".join(payload["ignored_fields"]), file=sys.stderr)
+    if not args.commit and sys.stdout.isatty():
+        print("\nNothing was written. Add --commit to make it real.")
+
+
+# ── many at once ─────────────────────────────────────────────────────────
+
+def put(into, path, value):
+    """payment.amount, or items.0.quantity, into nested data."""
+    parts = path.split(".")
+    for i, part in enumerate(parts[:-1]):
+        into = into.setdefault(part, {})
+        if not isinstance(into, dict):
+            die(f"The columns {path} and {'.'.join(parts[:i + 1])} cannot both be there.")
+    if parts[-1] in into:
+        die(f"The column {path} is given twice, once inside another.")
+    into[parts[-1]] = value
+
+
+def lists(value):
+    """Turns {"0": ..., "1": ...} into a list."""
+    if isinstance(value, list):
+        return [lists(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    value = {k: lists(v) for k, v in value.items()}
+    if value and all(k.isdigit() for k in value):
+        return [value[k] for k in sorted(value, key=int)]
+    return value
+
+
+def bulk_rows(path, inputs):
+    """(what to call the row, its data)"""
+    text = read_file(path, encoding="utf-8-sig", newline="")
+
+    if path.lower().endswith(".json"):
+        rows = read_json(text, path)
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            die(f"{path} must hold a list of objects.")
+        return [(str(i), r) for i, r in enumerate(rows, 1)]
+
+    reader = csv.DictReader(text.splitlines(keepends=True))
+    names = reader.fieldnames or []
+    if len(set(names)) != len(names) or any(not n or not n.strip() for n in names):
+        die(f"{path}: every column needs a name of its own in the first line.")
+
+    out = []
+    for cells in reader:
+        if None in cells or None in cells.values():
+            die(f"{path} line {reader.line_num}: not as many cells as there are columns. "
+                "A comma inside a value needs the value in quotes.")
+        row = {}
+        for name, cell in cells.items():
+            cell, name = cell.strip(), name.strip()
+            if cell == "":
+                continue
+            if (inputs.get(name) or {}).get("type") in ("list", "object"):
+                cell = read_json(cell, f"{path} line {reader.line_num}, {name}")
+            put(row, name, cell)
+        if row:
+            out.append((str(reader.line_num), lists(row)))
+    return out
+
+
+def cmd_bulk(args):
+    found = [a for a in request("GET", "actions", {"resource": args.resource})["actions"] if a["action"] == args.action]
+    if not found:
+        die(f"You cannot {args.action} on {args.resource}. Run:  erp actions {args.resource}")
+    rows = bulk_rows(args.file, found[0].get("input") or {})
+    if not rows:
+        die(f"{args.file} holds no rows.")
+
+    # A row's key comes from what is in it and where it goes, so the same row sent
+    # again is the same request however the file was reordered, and is a new one on
+    # another server. Two rows that are truly alike are told apart by counting.
+    base = target().base
+    business = request("GET", "whoami")["business_id"]
+    seen, work = {}, []
+    for name, data in rows:
+        same = json.dumps([base, business, args.resource, args.action, args.key, data], sort_keys=True)
+        seen[same] = seen.get(same, 0) + 1
+        key = "bulk-" + hashlib.sha256(f"{same}#{seen[same]}".encode()).hexdigest()
+        if args.action == "update" and data.get("id"):
+            # The record first, so that the results tell what was last sent for it.
+            key = key[:5] + hashlib.sha256(f"{base} {business} {data['id']}".encode()).hexdigest()[:16] + "-" + key[5:]
+        work.append((name, data, key))
+
+    path = args.results or (f"{os.path.splitext(args.file)[0]}.{args.resource}-{args.action}"
+                            + (".result.csv" if args.commit else ".preview.csv"))
+    if os.path.abspath(path) == os.path.abspath(args.file):
+        die("The results cannot go into the file the rows come from.")
+    if args.commit:
+        say_where()
+    done = set()
+    again = args.commit and os.path.exists(path)
+    if again:
+        with open(path, newline="", encoding="utf-8") as fh:
+            before = [r for r in csv.DictReader(fh) if r.get("status") in ("done", "repeated")]
+        done = already_done([r["key"] for r in before], [key for _, _, key in work])
+        elsewhere = {r.get("server") for r in before} - {base, None, ""}
+        if elsewhere:
+            print(f"Earlier rows of {path} went to {', '.join(sorted(elsewhere))}. This run goes to {base}, "
+                  "where none of those count as done.", file=sys.stderr)
+
+    counts = {"done": 0, "repeated": 0, "checked": 0, "failed": 0, "unsure": 0, "skipped": 0}
+    with open(path, "a" if again else "w", newline="", encoding="utf-8") as fh:
+        out = csv.writer(fh)
+        if not again:
+            out.writerow(["row", "status", "id", "message", "key", "server"])
+        for name, data, key in work:
+            if key in done:
+                counts["skipped"] += 1
+                continue
+            record, message = "", ""
+            try:
+                answer, asked = send_row(args, data, key)
+                status = "done" if args.commit else "checked"
+                # The first time of asking, so it was some earlier run that did it and not this one.
+                if args.commit and answer.get("repeated") and asked == 1:
+                    if args.action == "update":
+                        # The record may have been changed since. What the file says is what it should be.
+                        answer, asked = send_row(args, data, f"{key}-{uuid.uuid4().hex[:8]}")
+                    else:
+                        status = "repeated"
+                        message = "already done by an earlier run with the same row; not done again"
+                result = answer.get("result") or {}
+                if isinstance(result, dict):
+                    record = next((result[k] for k in result if (k == "id" or k.endswith("_id")) and result[k]), "")
+                if answer.get("ignored_fields"):
+                    message = "ignored: " + ", ".join(answer["ignored_fields"])
+            except ApiError as exc:
+                status, message = "failed", str(exc)
+                if args.commit and exc.unsure:
+                    status = "unsure"
+                    message += " It may or may not have been saved. Run the same command again: it finishes the row and never does it twice."
+            counts[status] += 1
+            out.writerow([name, status, record, message, key, base])
+            fh.flush()  # what is done is on record even if this is stopped now
+            if status in ("failed", "unsure"):
+                print(f"row {name}: {message}", file=sys.stderr)
+                if not args.go_on:
+                    break
+
+    left = len(rows) - sum(counts.values())
+    emit({"resource": args.resource, "action": args.action, "committed": args.commit, "rows": len(rows),
+          **counts, "not_tried": left, "results": path}, args.json)
+    if counts["skipped"]:
+        print(f"{counts['skipped']} rows were done in an earlier run and left alone. To do the whole file once more "
+              "on purpose, give the run a name:  --key <name>", file=sys.stderr)
+    if counts["repeated"]:
+        print(f"{counts['repeated']} rows had already been done by an earlier run, from this file or another, and were NOT done "
+              "again (status: repeated). If they are new ones that happen to be alike, name this run:  --key <name>", file=sys.stderr)
+    if not args.commit and not counts["failed"] and sys.stdout.isatty():
+        print("\nNothing was written. Add --commit to make it real.")
+    if counts["failed"] or counts["unsure"]:
+        sys.exit(1)
+
+
+def already_done(before, work):
+    """The keys of this file that need not be sent.
+
+    For an update the order matters. A price set to 100, to 120 and to 100 again has the
+    first row twice, and the second time is no repetition. So for each record, rows are
+    left out only as long as they carry on from where the results end."""
+    def by_record(keys):
+        out = {}
+        for key in keys:
+            parts = key.split("-")
+            out.setdefault(parts[1] if len(parts) == 3 else None, []).append(key)
+        return out
+
+    had, done = by_record(before), set()
+    for record, keys in by_record(work).items():
+        past = had.get(record, [])
+        if record is None:
+            done.update(set(keys) & set(past))
+            continue
+        n = next((n for n in range(min(len(keys), len(past)), 0, -1) if past[-n:] == keys[:n]), 0)
+        done.update(keys[:n])
+    return done
+
+
+def send_row(args, data, key):
+    """The answer, and how many times it was asked for. With a key a lost answer can simply be
+    asked for again."""
+    for asked, wait in enumerate((2, 5, 15, None), 1):
         try:
-            data = json.loads(args.data)
-        except json.JSONDecodeError as exc:
-            die(f"--data is not valid JSON: {exc}")
+            return send(args.resource, args.action, data, args.commit, key if args.commit else None), asked
+        except ApiError as exc:
+            # 409: our own earlier try is still being worked on.
+            if wait is None or not args.commit or not (exc.passing or exc.status == 409):
+                raise
+            time.sleep(wait)
 
-        payload = request("POST", f"write/{args.resource}/{action}", body={
-            "data": json.dumps(data),
-            "commit": "1" if args.commit else "0",
-        })
 
-        emit(payload, args.json)
+# ── reports ──────────────────────────────────────────────────────────────
 
-        if not args.commit and sys.stdout.isatty():
-            print("\nNothing was written. Add --commit to make it real.")
+def cmd_reports(args):
+    emit(request("GET", "reports"), args.json, "reports", ["report", "label"])
 
-    return run
+
+def cmd_report(args):
+    show_report(args, args.name, dict(pairs(args.param, "--param")))
+
+
+def cmd_gst(args):
+    show_report(args, "gst_" + args.kind, {"from": getattr(args, "from"), "to": args.to,
+                "detail": "1" if args.detail else None, "register": "1" if args.register else None})
+
+
+def show_report(args, name, params):
+    payload = request("GET", "report/" + urllib.parse.quote(name, safe=""), params)
+    if not args.csv:
+        rows = payload["data"].get("rows") if isinstance(payload["data"], dict) else None
+        return emit(dict(payload, rows=rows) if rows and sys.stdout.isatty() and not args.json else payload, args.json, "rows")
+
+    data = payload["data"]
+    tables = {k: v for k, v in data.items() if isinstance(v, list) and v and all(isinstance(r, dict) for r in v)}
+    pick = args.table or ("rows" if "rows" in data else next(iter(tables)) if len(tables) == 1 else None)
+    if pick is None or not isinstance(data.get(pick), list):
+        die("Which table? Add  --table " + " | ".join(tables) if tables else "This report has no rows to save.")
+
+    rows = data[pick]
+    columns = list(dict.fromkeys(k for r in rows for k in r))
+    with open(args.csv, "w", newline="", encoding="utf-8-sig") as fh:
+        out = csv.writer(fh)
+        out.writerow(columns)
+        out.writerows([cell(r.get(c)) for c in columns] for r in rows)
+    print(f"{len(rows)} rows saved to {args.csv}", file=sys.stderr)
+
+
+def cell(value):
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
+    # A spreadsheet runs a cell that starts like a formula, and a customer's name may.
+    if isinstance(value, str) and value[:1] in ("=", "@", "\t", "\r"):
+        return "'" + value
+    return value
 
 
 def cmd_trial_balance(args):
@@ -303,9 +1399,37 @@ def main():
 
     p = argparse.ArgumentParser(prog="erp", description="Command line for an UltimatePOS-based ERP")
     p.add_argument("--json", action="store_true", help="always print JSON")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--profile", metavar="N", help="the stored ERP this one command goes to")
 
-    sub.add_parser("login", help="store the server and token").set_defaults(fn=cmd_login)
+    # The same two after the command's name, where people also write them.
+    both = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    both.add_argument("--json", action="store_true", help="always print JSON")
+    both.add_argument("--profile", metavar="N", help="the stored ERP this one command goes to")
+    sub = p.add_subparsers(dest="cmd", required=True,
+                           parser_class=lambda **kw: argparse.ArgumentParser(parents=[both], **kw))
+
+    s = sub.add_parser("login", help="sign in to an ERP through the browser, and use it from now on")
+    s.add_argument("--url", help="its address, as in the browser; asked for if left out")
+    s.add_argument("--name", metavar="N", help="what to call it; the address's host if left out")
+    s.add_argument("--write", action="store_true", help="let it work as you, not only look")
+    s.add_argument("--token", action="store_true", help="paste a token made on the server instead of using the browser")
+    s.set_defaults(fn=cmd_login)
+
+    sub.add_parser("profiles", help="the ERPs signed in to on this machine").set_defaults(fn=cmd_profiles)
+
+    s = sub.add_parser("use", help="go over to another stored ERP")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_use)
+
+    s = sub.add_parser("logout", help="forget a stored ERP and its token")
+    s.add_argument("name", nargs="?", help="the one in use if left out")
+    s.set_defaults(fn=cmd_logout)
+
+    s = sub.add_parser("set-url", help="the ERP has moved to another address")
+    s.add_argument("url")
+    s.add_argument("--keep-token", action="store_true",
+                   help="send the present token to the new address: only if it is the same ERP and you trust the address")
+    s.set_defaults(fn=cmd_set_url)
     sub.add_parser("whoami", help="who this token acts as").set_defaults(fn=cmd_whoami)
     sub.add_parser("resources", help="what can be reached").set_defaults(fn=cmd_resources)
 
@@ -330,12 +1454,54 @@ def main():
     s.add_argument("id")
     s.set_defaults(fn=cmd_get)
 
-    for action in ("create", "update"):
-        s = sub.add_parser(action, help=f"{action} a row (dry run unless --commit)")
+    s = sub.add_parser("actions", help="what you may do, and what it wants")
+    s.add_argument("resource", nargs="?")
+    s.set_defaults(fn=cmd_actions)
+
+    for name in ("do", "create", "update", "delete"):
+        s = sub.add_parser(name, help="run an action (a preview unless --commit)" if name == "do"
+                           else f"short for: do <resource> {name}")
         s.add_argument("resource")
-        s.add_argument("--data", required=True, help="JSON object")
+        if name == "do":
+            s.add_argument("action")
+        else:
+            s.set_defaults(action=name)
+        s.add_argument("--id", type=int, help="the record")
+        s.add_argument("--data", help="the fields as a JSON object, or - for standard input")
+        s.add_argument("--file", help="the fields from a JSON file")
+        s.add_argument("--attach", action="append", metavar="FIELD=PATH", help="a file for a field")
+        s.add_argument("--key", help="makes it safe to send twice")
         s.add_argument("--commit", action="store_true", help="actually write it")
-        s.set_defaults(fn=cmd_write(action))
+        s.set_defaults(fn=cmd_do)
+
+    s = sub.add_parser("bulk", help="run an action once per row of a file")
+    s.add_argument("resource")
+    s.add_argument("action")
+    s.add_argument("--file", required=True, help="CSV with a header line, or a JSON list")
+    s.add_argument("--commit", action="store_true", help="actually write them")
+    s.add_argument("--continue", dest="go_on", action="store_true", help="go on after a row that fails")
+    s.add_argument("--results", metavar="FILE", help="where to write what became of each row")
+    s.add_argument("--key", help="a name for this run, to do a file again on purpose")
+    s.set_defaults(fn=cmd_bulk)
+
+    sub.add_parser("reports", help="the reports you may run").set_defaults(fn=cmd_reports)
+
+    s = sub.add_parser("report", help="run a report")
+    s.add_argument("name")
+    s.add_argument("--param", action="append", metavar="KEY=VALUE")
+    s.set_defaults(fn=cmd_report)
+    saved = [s]
+
+    s = sub.add_parser("gst", help="GST on sales or purchases")
+    s.add_argument("kind", choices=["sales", "purchases"])
+    s.add_argument("--from", dest="from", required=True)
+    s.add_argument("--to", required=True)
+    s.add_argument("--detail", action="store_true", help="each invoice that goes out on its own")
+    s.add_argument("--register", action="store_true", help="one row per invoice, rate and HSN")
+    s.set_defaults(fn=cmd_gst)
+    for s in saved + [s]:
+        s.add_argument("--csv", metavar="FILE", help="save the rows as CSV")
+        s.add_argument("--table", help="which table, when the report has several")
 
     s = sub.add_parser("trial-balance", help="whether the ledger balances")
     s.add_argument("--from", dest="from")
@@ -343,6 +1509,8 @@ def main():
     s.set_defaults(fn=cmd_trial_balance)
 
     args = p.parse_args()
+    global PROFILE
+    PROFILE = args.profile
 
     try:
         args.fn(args)
