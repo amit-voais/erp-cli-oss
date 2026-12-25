@@ -1,6 +1,6 @@
 # The `erp` command line
 
-A command line onto CorpRaasta. Reads most of the system, writes where it is
+A command line onto your ERP. Reads most of the system, writes where it is
 safe to. Built to be driven by an agent as much as by a person.
 
 Read this before using it. The rules at the bottom are not style preferences —
@@ -151,8 +151,7 @@ Issuing requires a shell on the server, on purpose.
 ## When something is missing
 
 A 403 says which permission or plan is missing; that is for the ERP's owner to
-change, not for you to work around. `docs/cli/COVERAGE.md` lists what is left
+change, not for you to work around. The ERP's own documents list what is left
 out on purpose, and why.
 
-Anything else is a code change, not a flag: `docs/cli/ADDING-AN-AREA.md`. A row
-written straight to a table looks right in a list and is wrong in every report.
+Anything else is a change to the ERP, not a flag here.
